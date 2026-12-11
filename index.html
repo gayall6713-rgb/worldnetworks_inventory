@@ -93,7 +93,7 @@ td .sub2{display:block;font-size:.76rem;color:var(--muted);font-weight:400;white
 .seg label:has(input[value="out"]:checked){background:var(--out-soft);color:var(--out)}
 .seg.three{grid-template-columns:1fr 1fr 1fr}
 .seg.vat label{padding:7px;font-size:.88rem}
-.seg label:has(input[name="tvat"]:checked){background:var(--accent-soft);color:var(--accent)}
+.seg.vat label:has(input:checked){background:var(--accent-soft);color:var(--accent)}
 .amt .vb{display:block;font-size:.76rem;font-weight:400;color:var(--muted);margin-top:2px}
 .seg label:has(input[value="use"]:checked){background:var(--out-soft);color:var(--out)}
 .seg label:has(input[value="return"]:checked){background:var(--accent-soft);color:var(--accent)}
@@ -304,7 +304,7 @@ td .sub2.show-sm{display:none}
         <button class="btn" type="submit" id="tSubmit">기록하기</button>
         <p class="msg" id="tMsg" role="status"></p>
       </form>
-      <p class="hint">출고 수량이 현재 재고보다 많으면 기록되지 않습니다. 잘못 넣은 기록은 아래 내역에서 취소하면 재고가 되돌아갑니다.</p>
+      <p class="hint">출고 수량이 현재 재고보다 많으면 기록되지 않습니다. 잘못 넣은 기록은 아래 입출고 내역에서 "수정"으로 수량·단가·날짜를 고치거나 "취소"하면 재고가 함께 맞춰집니다.</p>
     </section>
   </div>
 
@@ -570,6 +570,34 @@ td .sub2.show-sm{display:none}
   </div>
 </dialog>
 
+<dialog id="editDlg">
+  <form class="dlg" id="editForm" autocomplete="off">
+    <h2 id="xTitle">기록 수정</h2>
+    <p class="meta" id="xItem" style="margin:0"></p>
+    <div class="two">
+      <label>수량<input id="xQty" type="number" inputmode="numeric" min="1" step="1" required></label>
+      <label>날짜<input id="xDate" type="date" required></label>
+    </div>
+    <div id="xPriceWrap">
+      <div class="two">
+        <label>단가 (원, 선택)<input id="xPrice" type="number" inputmode="decimal" min="0" step="any" placeholder="0"></label>
+        <label>금액 (부가세 포함 합계)<output id="xAmount" class="amt none">–</output></label>
+      </div>
+      <div class="seg vat" role="radiogroup" aria-label="단가의 부가세" style="margin-top:8px">
+        <label><input type="radio" name="xvat" id="xVatIn" value="in" checked>단가에 부가세 포함</label>
+        <label><input type="radio" name="xvat" id="xVatEx" value="ex">부가세 별도 (+10%)</label>
+      </div>
+    </div>
+    <label>거래처 / 현장 / 메모 (선택)<input id="xMemo" type="text" maxlength="80"></label>
+    <p class="hint">수량을 바꾸면 그 차이만큼 현재 재고도 함께 바뀝니다.</p>
+    <p class="msg" id="xMsg" role="status"></p>
+    <div class="acts">
+      <button class="btn ghost" type="button" id="xNo">닫기</button>
+      <button class="btn" type="submit" id="xOk">수정 저장</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="confirmDlg">
   <div class="dlg">
     <h2 id="cTitle">확인</h2>
@@ -624,7 +652,7 @@ const SCRIPT_URL_DEFAULT = 'https://script.google.com/macros/s/AKfycbzdZ6yB6BdtF
   }
   function apply(j){
     state = { role:j.role==='emp'?'emp':'admin', me:j.me||null, empPwSet:!!j.empPwSet, items:j.items||[], logs:j.logs||[], logTotal:j.logTotal||0,
-      priceSupported: !!j.priceSupported, vatSupported: !!j.vatSupported, empSupported: Array.isArray(j.employees), employees:j.employees||[], empLogs:j.empLogs||[], empLogTotal:j.empLogTotal||0, empStock:j.empStock||[],
+      priceSupported: !!j.priceSupported, vatSupported: !!j.vatSupported, editSupported: !!j.editSupported, empSupported: Array.isArray(j.employees), employees:j.employees||[], empLogs:j.empLogs||[], empLogTotal:j.empLogTotal||0, empStock:j.empStock||[],
       sheetUrl:j.sheetUrl, folderUrl:j.folderUrl, lastBackup:j.lastBackup, at:new Date().toISOString() };
     put(K.cache, JSON.stringify(state));
     render();
@@ -1118,6 +1146,9 @@ const SCRIPT_URL_DEFAULT = 'https://script.google.com/macros/s/AKfycbzdZ6yB6BdtF
       if(amt){ amtSum+=amt; amtCnt++; }
       const it=state.items.find(i=>i.id===l.itemId);
       const undo=el('button',{cls:'mini',type:'button',text:'취소'}); undo.onclick=()=>cancelLog(l);
+      const linked=(state.empLogs||[]).some(x=>x.link===l.id);
+      let edit=null;
+      if(!linked){ edit=el('button',{cls:'mini',type:'button',text:'수정',title:'날짜·수량·단가·메모 고치기'}); edit.onclick=()=>editLog(l); }
       let asg=null;
       if(l.type==='out' && state.empSupported && (state.employees||[]).length && !(state.empLogs||[]).some(x=>x.link===l.id)){
         asg=el('button',{cls:'mini',type:'button',text:'직원 지정',title:'이 출고를 직원에게 준 것으로 바꿔 직원 재고에 넣습니다'}); asg.onclick=()=>assignOut(l);
@@ -1129,7 +1160,7 @@ const SCRIPT_URL_DEFAULT = 'https://script.google.com/macros/s/AKfycbzdZ6yB6BdtF
         el('td',{cls:'r num qty '+l.type},[document.createTextNode((l.type==='in'?'+':'−')+fmt(l.qty)),amt?el('span',{cls:'sub2 show-sm',text:won(amt)}):null]),
         el('td',{cls:'r num nw hide-sm'},amt?[document.createTextNode(won(amt)),el('span',{cls:'sub2',text:'단가 '+fmt(l.price)+(mo.vat==='ex'?' · 부가세 별도':' · 부가세 포함')})]:[el('span',{cls:'meta',text:'–'})]),
         el('td',{cls:'hide-sm meta',text:l.memo||''}),
-        el('td',{cls:'r'},[el('div',{cls:'rowbtns'},[asg,undo])])
+        el('td',{cls:'r'},[el('div',{cls:'rowbtns'},[asg,edit,undo])])
       ]));
     });
     $('logNote').textContent = (amtCnt ? '위 목록의 입고 금액 합계 '+won(amtSum)+' (부가세 포함, '+fmt(amtCnt)+'건, 단가 넣은 입고만). ' : '')
@@ -1170,6 +1201,44 @@ const SCRIPT_URL_DEFAULT = 'https://script.google.com/macros/s/AKfycbzdZ6yB6BdtF
     $('aOk').onclick=async()=>{ $('aOk').disabled=true; if(await act('assignOut',{id:l.id,empId:s.value},'aMsg')) $('assignDlg').close(); $('aOk').disabled=false; };
   }
   $('aNo').onclick=()=>$('assignDlg').close();
+
+  /* 입출고 기록 수정 (직원과 이어진 기록은 취소 후 다시 기록) */
+  function xCalc(){
+    const q=Math.floor(+$('xQty').value)||0, p=+$('xPrice').value||0, o=$('xAmount');
+    o.textContent='';
+    if(p>0&&q>0){ const m=vatSplit(q*p,document.querySelector('input[name="xvat"]:checked').value);
+      o.appendChild(document.createTextNode(won(m.total))); o.appendChild(el('span',{cls:'vb',text:'공급가액 '+won(m.supply)+' + 부가세 '+won(m.tax)})); }
+    else o.textContent=p>0?'수량을 넣으면 계산':'–';
+    o.classList.toggle('none',!(p>0&&q>0));
+  }
+  ['xQty','xPrice'].forEach(id=>$(id).addEventListener('input',xCalc));
+  document.querySelectorAll('input[name="xvat"]').forEach(r=>r.addEventListener('change',xCalc));
+  let editing=null;
+  function editLog(l){
+    if(!state.editSupported){ toastAsk(); return; }
+    editing=l;
+    const it=state.items.find(i=>i.id===l.itemId);
+    $('xTitle').textContent=(l.type==='in'?'입고':'출고')+' 기록 수정';
+    $('xItem').textContent=it?label(it):(l.itemName||'');
+    $('xQty').value=l.qty; $('xDate').value=l.date||today(); $('xMemo').value=l.memo||'';
+    $('xPriceWrap').hidden=l.type!=='in';
+    $('xPrice').value=+l.price>0?String(+l.price):'';
+    (l.vat==='ex'?$('xVatEx'):$('xVatIn')).checked=true;
+    $('xMsg').textContent=''; xCalc(); $('editDlg').showModal();
+  }
+  function toastAsk(){ ask('수정 기능 준비 필요','기록을 고치려면 구글 Apps Script를 새 버전으로 배포해야 합니다. 그 전에는 "취소"한 뒤 다시 기록해 주세요.'); }
+  $('xNo').onclick=()=>$('editDlg').close();
+  $('editForm').addEventListener('submit',async e=>{
+    e.preventDefault(); if(!editing) return;
+    const qty=Math.floor(+$('xQty').value), price=+$('xPrice').value||0;
+    if(!(qty>0)) return msg('xMsg','수량을 1 이상으로 입력해 주세요.');
+    if(price<0) return msg('xMsg','단가는 0 이상으로 입력해 주세요.');
+    $('xOk').disabled=true; msg('xMsg','저장 중…',true);
+    const ok=await act('editLog',{log:{id:editing.id,qty,date:$('xDate').value,memo:$('xMemo').value.trim(),price:editing.type==='in'?price:0,
+      vat:document.querySelector('input[name="xvat"]:checked').value}},'xMsg');
+    $('xOk').disabled=false;
+    if(ok) $('editDlg').close();
+  });
 
   async function cancelLog(l){
     const linked=(state.empLogs||[]).find(x=>x.link===l.id);
