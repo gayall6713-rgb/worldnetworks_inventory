@@ -12,6 +12,9 @@
  *  - 변경 기록: 누가 언제 어느 기기에서 무엇을 바꿨는지 "변경기록" 시트에 한 줄씩 남습니다.
  *  - 입고 단가·금액: 입고할 때 단가를 넣으면 금액(수량×단가)이 "입출고" 시트 J·K칸에 함께 저장됩니다.
  *    (예전 기록은 빈칸 그대로. 시트에서 단가만 적어 넣어도 앱에서는 금액이 계산되어 보입니다.)
+ *  - 부가세: 입고 단가가 "부가세 포함"인지 "부가세 별도"인지 L칸에 적고, 공급가액·부가세액(10%)·합계금액을 M·N·O칸에 저장합니다.
+ *    L칸이 빈 예전 기록은 "부가세 포함"으로 봅니다. 시트에서 L칸을 "별도"로 고치면 앱에서는 새로 계산되어 보입니다.
+ *  - 입출고 수정: 내역의 "수정" 버튼으로 날짜·수량·메모·단가를 고치면, 수량 차이만큼 현재 재고도 함께 맞춥니다.
  *
  * 설치 방법은 같은 폴더의 설치안내.md 를 보세요.
  */
@@ -19,7 +22,7 @@
 const APP_NAME = '월드네트웍스 재고관리';
 const TZ = 'Asia/Seoul';
 const ITEM_HEAD = ['ID', '구분', '품목명', '규격', '색상', '단위', '최소재고', '현재재고', '등록일시', '수정일시'];
-const LOG_HEAD = ['ID', '날짜', '입출고', '품목ID', '품목명', '수량', '메모', '기록일시', '기록기기', '단가', '금액'];
+const LOG_HEAD = ['ID', '날짜', '입출고', '품목ID', '품목명', '수량', '메모', '기록일시', '기록기기', '단가', '금액', '부가세', '공급가액', '부가세액', '합계금액'];
 const EMP_HEAD = ['ID', '이름', '연락처', '메모', '등록일시', '수정일시', '권한'];
 const AUDIT_HEAD = ['일시', '이름', '권한', '기기', '작업', '내용'];
 const ELOG_HEAD = ['ID', '날짜', '구분', '직원ID', '직원이름', '품목ID', '품목명', '수량', '메모', '본사기록ID', '기록일시', '기록기기'];
@@ -94,6 +97,7 @@ function handle(req) {
     case 'saveItem': audit(req.item && req.item.id ? '품목 수정' : '품목 추가', saveItem(req.item || {}, d)); return listAll('품목을 저장했습니다.');
     case 'deleteItem': audit('품목 삭제', deleteItem(req.id)); return listAll('품목을 삭제했습니다.');
     case 'addLog': m = addLog(req.log || {}, d); audit(req.log && req.log.type === 'out' ? '출고' : '입고', m); return listAll(m);
+    case 'editLog': m = editLog(req.log || {}); audit('입출고 수정', m); return listAll('기록을 수정했습니다. ' + m);
     case 'cancelLog': audit('입출고 취소', cancelLog(req.id)); return listAll('기록을 취소하고 재고를 되돌렸습니다.');
     case 'saveEmp': audit(req.emp && req.emp.id ? '직원 수정' : '직원 추가', saveEmp(req.emp || {})); return listAll('직원을 저장했습니다.');
     case 'deleteEmp': audit('직원 삭제', deleteEmp(req.id)); return listAll('직원을 삭제했습니다.');
@@ -342,12 +346,20 @@ function readItems() {
   return out;
 }
 
-function readLogs() {
-  const sh = sheet('입출고');
+function ensureLogHead(sh) {
   if (sh.getRange(1, 10).getValue() !== '단가') {   // 예전 시트에 단가·금액 칸 추가
     sh.getRange(1, 10, 1, 2).setValues([['단가', '금액']]).setFontWeight('bold').setBackground('#e2edf5');
     sh.getRange('K:K').setNumberFormat('#,##0');
   }
+  if (sh.getRange(1, 12).getValue() !== '부가세') {   // 부가세 포함/별도 + 공급가액·부가세액·합계금액 칸 추가
+    sh.getRange(1, 12, 1, 4).setValues([['부가세', '공급가액', '부가세액', '합계금액']]).setFontWeight('bold').setBackground('#e2edf5');
+    sh.getRange('M:O').setNumberFormat('#,##0');
+  }
+  return sh;
+}
+
+function readLogs() {
+  const sh = ensureLogHead(sheet('입출고'));
   const v = sh.getDataRange().getValues();
   const out = [];
   for (let r = 1; r < v.length; r++) {
@@ -355,9 +367,18 @@ function readLogs() {
     if (!x[0]) continue;
     out.push({ id: String(x[0]), date: fmtDay(x[1]), type: x[2] === '출고' ? 'out' : 'in', itemId: String(x[3]), itemName: String(x[4] || ''),
       qty: num(x[5]), memo: String(x[6] || ''), at: x[7] instanceof Date ? fmtTime(x[7]) : String(x[7] || ''),
-      price: num(x[9]), amount: x[10] !== '' && x[10] != null ? num(x[10]) : Math.round(num(x[5]) * num(x[9])), row: r + 1 });
+      price: num(x[9]), amount: x[10] !== '' && x[10] != null ? num(x[10]) : Math.round(num(x[5]) * num(x[9])),
+      vat: String(x[11] || '').indexOf('별도') >= 0 ? 'ex' : 'in', vatSet: String(x[11] || '') !== '', row: r + 1 });
   }
   return out;
+}
+
+/* 부가세 나누기. base = 수량×단가. 별도면 공급가액=base, 부가세=10%(원 미만 버림). 포함이면 합계=base에서 공급가액을 거꾸로 계산 */
+function vatSplit(base, vat) {
+  base = Math.round(num(base));
+  if (vat === 'ex') { const v = Math.floor(base * 0.1); return { supply: base, tax: v, total: base + v }; }
+  const s = Math.round(base / 1.1);
+  return { supply: s, tax: base - s, total: base };
 }
 
 function readEmps() {
@@ -445,7 +466,7 @@ function listAll(message) {
   }
   return {
     ok: true, role: 'admin', me, empPwSet: !!P.getProperty('EMP_PW_HASH'), message: message || '', items, logs: sent, logTotal: logs.length,
-    employees: emps, empLogs: esent, empLogTotal: elogs.length, empStock, priceSupported: true,
+    employees: emps, empLogs: esent, empLogTotal: elogs.length, empStock, priceSupported: true, vatSupported: true, editSupported: true,
     sheetUrl: 'https://docs.google.com/spreadsheets/d/' + P.getProperty('SHEET_ID'),
     folderUrl: 'https://drive.google.com/drive/folders/' + P.getProperty('FOLDER_ID'),
     lastBackup: P.getProperty('LAST_BACKUP') || '', serverTime: fmtTime()
@@ -505,8 +526,10 @@ function addLog(l, device) {
   const memo = clean(l.memo, 80);
   const price = type === 'in' ? Math.max(0, Math.round(num(l.price) * 100) / 100) : 0;   // 단가 (입고만)
   const amount = Math.round(qty * price);
-  sheet('입출고').appendRow([lid, day, type === 'in' ? '입고' : '출고', it.id, itemLabel(it), qty, emp ? clean('[직원 출고] ' + emp.name + (memo ? ' · ' + memo : ''), 80) : memo, now, who(device),
-    price ? price : '', price ? amount : '']);
+  const vat = l.vat === 'ex' ? 'ex' : 'in';
+  const sp = vatSplit(amount, vat);
+  ensureLogHead(sheet('입출고')).appendRow([lid, day, type === 'in' ? '입고' : '출고', it.id, itemLabel(it), qty, emp ? clean('[직원 출고] ' + emp.name + (memo ? ' · ' + memo : ''), 80) : memo, now, who(device),
+    price ? price : '', price ? amount : '', price ? (vat === 'ex' ? '별도' : '포함') : '', price ? sp.supply : '', price ? sp.tax : '', price ? sp.total : '']);
   const sh = sheet('품목');
   sh.getRange(it.row, 8).setValue(next);
   sh.getRange(it.row, 10).setValue(now);
@@ -515,7 +538,7 @@ function addLog(l, device) {
     return itemLabel(it) + ' ' + qty + it.unit + ' ' + emp.name + '님에게 출고했습니다. 본사 재고 ' + next + it.unit + ', ' + emp.name + '님 재고 ' + empBal(emp.id, it.id) + it.unit;
   }
   const won = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  return itemLabel(it) + ' ' + qty + it.unit + ' ' + (type === 'in' ? '입고' : '출고') + ' 기록했습니다.' + (price ? ' 단가 ' + won(price) + '원 × ' + qty + ' = ' + won(amount) + '원.' : '') + ' 현재 ' + next + it.unit;
+  return itemLabel(it) + ' ' + qty + it.unit + ' ' + (type === 'in' ? '입고' : '출고') + ' 기록했습니다.' + (price ? ' 단가 ' + won(price) + '원(부가세 ' + (vat === 'ex' ? '별도' : '포함') + ') × ' + qty + ' = 공급가액 ' + won(sp.supply) + '원 + 부가세 ' + won(sp.tax) + '원 = 합계 ' + won(sp.total) + '원.' : '') + ' 현재 ' + next + it.unit;
 }
 
 function dayOf(d) { return /^\d{4}-\d{2}-\d{2}$/.test(String(d || '')) ? d : Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'); }
@@ -542,6 +565,43 @@ function cancelLog(id) {
   sheet('입출고').deleteRow(lg.row);
   if (el) sheet('직원재고').deleteRow(el.row);
   return lg.date + ' ' + (lg.type === 'in' ? '입고' : '출고') + ' ' + lg.itemName + ' ' + lg.qty + (lg.memo ? ' (' + lg.memo + ')' : '') + (el ? ' · ' + el.empName + '님 직원 기록도 함께' : '');
+}
+
+/** 입출고 기록 고치기 (날짜·수량·메모, 입고는 단가·부가세도). 수량이 바뀌면 그 차이만큼 현재 재고도 맞춤 */
+function editLog(e) {
+  const lg = readLogs().find(x => x.id === e.id);
+  if (!lg) throw new Error('기록을 찾지 못했습니다. 화면을 새로고침해 주세요.');
+  if (readEmpLogs().some(x => x.link === lg.id))
+    throw new Error('직원과 이어진 기록(직원 출고·반납)은 고칠 수 없습니다. 취소한 뒤 다시 기록해 주세요.');
+  const it = readItems().find(x => x.id === lg.itemId);
+  const unit = it ? it.unit : '개';
+  const qty = Math.floor(num(e.qty));
+  if (!(qty > 0)) throw new Error('수량을 1 이상으로 입력해 주세요.');
+  const diff = lg.type === 'in' ? qty - lg.qty : lg.qty - qty;   // 현재 재고에 더할 값
+  if (it && it.stock + diff < 0)
+    throw new Error('현재 재고가 ' + it.stock + unit + '라서 수량을 ' + qty + '(으)로 바꿀 수 없습니다. (이미 출고된 만큼보다 적게 줄일 수 없음)');
+  const day = dayOf(e.date || lg.date);
+  const memo = clean(e.memo, 80);
+  const sh = ensureLogHead(sheet('입출고'));
+  sh.getRange(lg.row, 2).setValue(day);
+  sh.getRange(lg.row, 6).setValue(qty);
+  sh.getRange(lg.row, 7).setValue(memo);
+  let money = '';
+  if (lg.type === 'in') {
+    const price = Math.max(0, Math.round(num(e.price) * 100) / 100);
+    const amount = Math.round(qty * price);
+    const vat = e.vat === 'ex' ? 'ex' : 'in';
+    const sp = vatSplit(amount, vat);
+    sh.getRange(lg.row, 10, 1, 6).setValues([price ? [price, amount, vat === 'ex' ? '별도' : '포함', sp.supply, sp.tax, sp.total] : ['', '', '', '', '', '']]);
+    if (price) money = ', 합계 ' + sp.total + '원(부가세 ' + (vat === 'ex' ? '별도' : '포함') + ')';
+  }
+  if (it && diff) {
+    const ish = sheet('품목');
+    ish.getRange(it.row, 8).setValue(it.stock + diff);
+    ish.getRange(it.row, 10).setValue(fmtTime());
+  }
+  return lg.itemName + ' ' + (lg.type === 'in' ? '입고' : '출고') + ' ' + lg.date + ' ' + lg.qty + unit + ' → ' + day + ' ' + qty + unit + money
+    + (it && diff ? ' · 현재 재고 ' + (it.stock + diff) + unit : '');
 }
 
 /** 예전에 직원 지정 없이 기록한 본사 출고를 직원에게 준 것으로 바꿈 → 그 직원 재고에 입고로 잡힘 (본사 재고는 그대로) */
